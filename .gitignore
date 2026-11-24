@@ -1,0 +1,40 @@
+# Secrets
+.env
+credentials.json
+*-credentials.json
+service-account.json
+
+# Virtualenv
+venv/
+.venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Pipeline artifacts
+images/*
+!images/.gitkeep
+!images/processed/
+images/processed/*
+!images/processed/.gitkeep
+cache/*
+!cache/.gitkeep
+output/*
+!output/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
