@@ -181,7 +181,8 @@ class GeminiClient:
         max_retries: int = MAX_RETRIES,
         max_requests_per_minute: int = MAX_REQUESTS_PER_MINUTE,
     ) -> None:
-        self.api_key = (api_key if api_key is not None else GEMINI_API_KEY).strip()
+        import os
+        self.api_key = (api_key if api_key is not None else (os.getenv("GEMINI_API_KEY") or GEMINI_API_KEY)).strip()
         self.model_name = resolve_model_name(model_name or GEMINI_MODEL)
         self.max_retries = max(1, max_retries)
         self._limiter = RequestRateLimiter(max_requests_per_minute)

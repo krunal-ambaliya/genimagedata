@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import config
+from batch_manager import BatchManager, get_safe_next_id
 from gemini_client import GeminiClient, GeminiError, load_cached
 from models import Specification, WatchData, WatchProduct
 from postprocess import enrich, make_slug
@@ -51,17 +52,29 @@ IMAGES_DIR = ROOT_DIR / "images"
 PROCESSED_DIR = IMAGES_DIR / "processed"
 OUTPUT_JSON = ROOT_DIR / "output" / "watches.json"
 CACHE_DIR = ROOT_DIR / "cache"
+TRASH_DIR = ROOT_DIR / "data" / "trash"
+TRASH_META_FILE = TRASH_DIR / "trash_meta.json"
 
 IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+TRASH_DIR.mkdir(parents=True, exist_ok=True)
 
-# Mount local images as static files for preview
+# Mount local images and trash as static files for preview
 app.mount("/images-static", StaticFiles(directory=str(IMAGES_DIR)), name="images-static")
+app.mount("/images-trash", StaticFiles(directory=str(TRASH_DIR)), name="images-trash")
 
 
 # -----------------------------------------------------------------------------
 # Pydantic Request Models
 # -----------------------------------------------------------------------------
+class GeminiKeyRequest(BaseModel):
+    gemini_key: str
+
+
+class ImageActionRequest(BaseModel):
+    filenames: list[str]
+
+
 class CloudinaryUploadRequest(BaseModel):
     id: int
     image_filename: str
@@ -91,6 +104,22 @@ class BatchRunRequest(BaseModel):
     force: Optional[bool] = False
 
 
+class CreateBatchRequest(BaseModel):
+    name: str
+    source_type: Optional[str] = "local_folder"  # "local_folder" | "uploaded_files"
+    folder_path: Optional[str] = None
+    filenames: Optional[list[str]] = None
+    config: Optional[dict[str, Any]] = None
+
+
+class BatchItemActionRequest(BaseModel):
+    item_ids: Optional[list[int]] = None
+
+
+class UpdateBatchItemRequest(BaseModel):
+    product: dict[str, Any]
+
+
 # -----------------------------------------------------------------------------
 # Helpers
 # -----------------------------------------------------------------------------
@@ -109,28 +138,8 @@ def get_db_connection():
 
 
 def get_next_id() -> int:
-    # Check DB highest ID
-    conn = get_db_connection()
-    if conn:
-        try:
-            with conn.cursor() as cur:
-                cur.execute('SELECT COALESCE(MAX(id), -1) FROM "products";')
-                max_id = cur.fetchone()["coalesce"]
-                conn.close()
-                if max_id >= 0:
-                    return max_id + 1
-        except Exception:
-            pass
-
-    # Fallback to output/watches.json
-    if OUTPUT_JSON.exists():
-        try:
-            data = json.loads(OUTPUT_JSON.read_text(encoding="utf-8"))
-            if data:
-                return max(int(item.get("id", 0)) for item in data) + 1
-        except Exception:
-            pass
-    return 0
+    """Safe ID allocation checking Neon DB, watches.json, and existing batches."""
+    return get_safe_next_id()
 
 
 # -----------------------------------------------------------------------------
@@ -189,6 +198,7 @@ def get_status():
         "local": {
             "images_count": len(local_images),
             "catalog_count": local_watches_count,
+            "batches_count": len(BatchManager.list_batches()),
         },
     }
 
@@ -400,21 +410,286 @@ def get_products():
 
 @app.get("/api/images")
 def list_local_images():
-    """List images in images/ with size and status."""
+    """List images in images/ with size, status, and Cloudinary/file date and timestamp."""
     results = []
     if not IMAGES_DIR.exists():
         return results
 
+    import re
+    from datetime import datetime
+
+    cloudinary_map = {}
+
+    # 1. Check cloudinary_upload_snapshot.json
+    snap_file = ROOT_DIR / "output" / "cloudinary_upload_snapshot.json"
+    if snap_file.is_file():
+        try:
+            snap_data = json.loads(snap_file.read_text(encoding="utf-8"))
+            for it in snap_data.get("items", []):
+                src = it.get("source")
+                url = it.get("secure_url", "")
+                m = re.search(r"/v(\d+)/", url)
+                ts = int(m.group(1)) if m else None
+                if src:
+                    cloudinary_map[src] = {"url": url, "timestamp": ts}
+        except Exception as e:
+            logger.warning(f"Error reading cloudinary snapshot: {e}")
+
+    # 2. Check watch_images.json
+    wi_file = ROOT_DIR / "output" / "watch_images.json"
+    if wi_file.is_file():
+        try:
+            wi_data = json.loads(wi_file.read_text(encoding="utf-8"))
+            if isinstance(wi_data, list):
+                for it in wi_data:
+                    name = it.get("image_name")
+                    url = it.get("image_url", "")
+                    if name and name not in cloudinary_map:
+                        m = re.search(r"/v(\d+)/", url)
+                        ts = int(m.group(1)) if m else None
+                        cloudinary_map[name] = {"url": url, "timestamp": ts}
+        except Exception as e:
+            logger.warning(f"Error reading watch_images.json: {e}")
+
+    # 3. Check batches
+    batches_dir = ROOT_DIR / "data" / "batches"
+    if batches_dir.exists():
+        for bfile in batches_dir.glob("*/batch.json"):
+            try:
+                bdata = json.loads(bfile.read_text(encoding="utf-8"))
+                for img in bdata.get("images", []):
+                    c_url = img.get("cloudinary_url")
+                    name = img.get("name")
+                    if c_url and name and name not in cloudinary_map:
+                        m = re.search(r"/v(\d+)/", c_url)
+                        ts = int(m.group(1)) if m else None
+                        cloudinary_map[name] = {"url": c_url, "timestamp": ts}
+            except Exception:
+                pass
+
     for f in sorted(IMAGES_DIR.glob("*.*")):
         if f.is_file() and f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
             cache_file = CACHE_DIR / f"{f.stem}.json"
+            c_info = cloudinary_map.get(f.name)
+            is_cloudinary = False
+            dt = None
+
+            if c_info and c_info.get("timestamp"):
+                try:
+                    dt = datetime.fromtimestamp(c_info["timestamp"])
+                    is_cloudinary = True
+                except Exception:
+                    pass
+
+            if not dt:
+                try:
+                    dt = datetime.fromtimestamp(f.stat().st_mtime)
+                except Exception:
+                    dt = datetime.now()
+
+            date_formatted = dt.strftime("%d/%m/%y")
+            time_formatted = dt.strftime("%H:%M:%S")
+
             results.append({
                 "name": f.name,
                 "size_kb": round(f.stat().st_size / 1024, 1),
                 "is_cached": cache_file.exists(),
+                "is_cloudinary": is_cloudinary,
+                "cloudinary_url": c_info["url"] if c_info else None,
+                "date_formatted": date_formatted,
+                "time_formatted": time_formatted,
                 "preview_url": f"/images-static/{f.name}",
             })
     return results
+
+
+# -----------------------------------------------------------------------------
+# Gemini Key Management (Persists to .env & runtime environment)
+# -----------------------------------------------------------------------------
+def update_env_file(key: str, value: str):
+    env_file = ROOT_DIR / ".env"
+    lines = []
+    found = False
+    if env_file.exists():
+        content = env_file.read_text(encoding="utf-8")
+        for line in content.splitlines():
+            if line.strip().startswith(f"{key}="):
+                lines.append(f"{key}={value}")
+                found = True
+            else:
+                lines.append(line)
+    if not found:
+        lines.append(f"{key}={value}")
+    env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@app.get("/api/settings/gemini-key")
+def get_gemini_key_status():
+    """Return masked Gemini key and configuration status."""
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    masked = f"{key[:6]}...{key[-4:]}" if len(key) > 10 else ("***" if key else "")
+    return {
+        "configured": bool(key),
+        "masked_key": masked,
+        "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+    }
+
+
+@app.post("/api/settings/gemini-key")
+def set_gemini_key(req: GeminiKeyRequest):
+    """Save Gemini key to runtime and persist to .env file."""
+    new_key = req.gemini_key.strip()
+    if not new_key:
+        raise HTTPException(status_code=400, detail="Gemini API key cannot be empty.")
+    os.environ["GEMINI_API_KEY"] = new_key
+    config.GEMINI_API_KEY = new_key
+    try:
+        update_env_file("GEMINI_API_KEY", new_key)
+    except Exception as e:
+        logger.warning(f"Failed to write .env file: {e}")
+    masked = f"{new_key[:6]}...{new_key[-4:]}" if len(new_key) > 10 else "***"
+    return {"success": True, "masked_key": masked, "message": "Gemini API key saved successfully."}
+
+
+# -----------------------------------------------------------------------------
+# Source Library: Safe Delete to Trash & Undo / Restore
+# -----------------------------------------------------------------------------
+def load_trash_meta() -> dict[str, Any]:
+    if TRASH_META_FILE.is_file():
+        try:
+            return json.loads(TRASH_META_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_trash_meta(data: dict[str, Any]):
+    TRASH_META_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+@app.post("/api/images/delete")
+def delete_images(req: ImageActionRequest):
+    """Move selected image files from images/ to data/trash/ with undo support."""
+    moved = []
+    meta = load_trash_meta()
+    from datetime import datetime, timezone
+
+    for fname in req.filenames:
+        clean_name = Path(fname).name
+        src_path = IMAGES_DIR / clean_name
+        if src_path.is_file():
+            dest_path = TRASH_DIR / clean_name
+            shutil.move(str(src_path), str(dest_path))
+
+            # Also move cache file if present
+            cache_file = CACHE_DIR / f"{src_path.stem}.json"
+            if cache_file.is_file():
+                trash_cache = TRASH_DIR / f"{src_path.stem}.json.cache"
+                shutil.move(str(cache_file), str(trash_cache))
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            now_dt = datetime.now()
+            meta[clean_name] = {
+                "deleted_at": now_iso,
+                "date_formatted": now_dt.strftime("%d/%m/%y"),
+                "time_formatted": now_dt.strftime("%H:%M:%S"),
+                "size_kb": round(dest_path.stat().st_size / 1024, 1),
+            }
+            moved.append(clean_name)
+
+    save_trash_meta(meta)
+    return {
+        "success": True,
+        "deleted_count": len(moved),
+        "deleted_files": moved,
+        "message": f"Moved {len(moved)} image(s) to Trash. You can undo this anytime.",
+    }
+
+
+@app.get("/api/images/trash")
+def list_trash_images():
+    """List images currently residing in data/trash/."""
+    meta = load_trash_meta()
+    results = []
+    image_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    from datetime import datetime
+
+    for f in sorted(TRASH_DIR.glob("*.*")):
+        if f.is_file() and f.suffix.lower() in image_exts:
+            item_meta = meta.get(f.name, {})
+            d_fmt = item_meta.get("date_formatted")
+            t_fmt = item_meta.get("time_formatted")
+            if not d_fmt or not t_fmt:
+                dt = datetime.fromtimestamp(f.stat().st_mtime)
+                d_fmt = dt.strftime("%d/%m/%y")
+                t_fmt = dt.strftime("%H:%M:%S")
+
+            results.append({
+                "name": f.name,
+                "size_kb": item_meta.get("size_kb", round(f.stat().st_size / 1024, 1)),
+                "deleted_at": item_meta.get("deleted_at"),
+                "date_formatted": d_fmt,
+                "time_formatted": t_fmt,
+                "preview_url": f"/images-trash/{f.name}",
+            })
+    return {"trash": results, "count": len(results)}
+
+
+@app.post("/api/images/restore")
+def restore_images(req: ImageActionRequest):
+    """Restore selected images from data/trash/ back to images/."""
+    restored = []
+    meta = load_trash_meta()
+
+    for fname in req.filenames:
+        clean_name = Path(fname).name
+        trash_path = TRASH_DIR / clean_name
+        if trash_path.is_file():
+            dest_path = IMAGES_DIR / clean_name
+            shutil.move(str(trash_path), str(dest_path))
+
+            # Also restore cache if present
+            trash_cache = TRASH_DIR / f"{trash_path.stem}.json.cache"
+            if trash_cache.is_file():
+                dest_cache = CACHE_DIR / f"{trash_path.stem}.json"
+                shutil.move(str(trash_cache), str(dest_cache))
+
+            if clean_name in meta:
+                del meta[clean_name]
+            restored.append(clean_name)
+
+    save_trash_meta(meta)
+    return {
+        "success": True,
+        "restored_count": len(restored),
+        "restored_files": restored,
+        "message": f"Restored {len(restored)} image(s) back to library.",
+    }
+
+
+@app.post("/api/images/trash/empty")
+def empty_trash(req: Optional[ImageActionRequest] = None):
+    """Permanently delete images in data/trash/."""
+    meta = load_trash_meta()
+    purged = []
+    image_exts = {".jpg", ".jpeg", ".png", ".webp"}
+
+    targets = req.filenames if (req and req.filenames) else [f.name for f in TRASH_DIR.glob("*.*") if f.is_file() and f.suffix.lower() in image_exts]
+
+    for fname in targets:
+        clean_name = Path(fname).name
+        p = TRASH_DIR / clean_name
+        if p.is_file():
+            p.unlink()
+            purged.append(clean_name)
+        c = TRASH_DIR / f"{Path(clean_name).stem}.json.cache"
+        if c.is_file():
+            c.unlink()
+        if clean_name in meta:
+            del meta[clean_name]
+
+    save_trash_meta(meta)
+    return {"success": True, "purged_count": len(purged), "message": f"Permanently deleted {len(purged)} image(s)."}
 
 
 # -----------------------------------------------------------------------------
@@ -467,6 +742,276 @@ async def upload_folder_files(files: list[UploadFile] = File(...)):
         })
 
     return {"uploaded_count": len(uploaded), "files": uploaded}
+
+
+# -----------------------------------------------------------------------------
+# Dedicated Batch Manager Endpoints (CRUD, Pause, Resume, Cancel, Retry, Commit)
+# -----------------------------------------------------------------------------
+@app.get("/api/id/next")
+def api_get_next_id():
+    """Return next safe product ID."""
+    return {"next_id": get_safe_next_id()}
+
+
+@app.get("/api/batches")
+def list_batches():
+    """List all batches with summary statistics."""
+    return {"batches": BatchManager.list_batches()}
+
+
+@app.post("/api/batches")
+def create_batch(req: CreateBatchRequest):
+    """Create a new batch job with isolated staging."""
+    try:
+        batch = BatchManager.create_batch(
+            name=req.name,
+            source_type=req.source_type or "local_folder",
+            folder_path=req.folder_path,
+            filenames=req.filenames,
+            config_options=req.config,
+        )
+        return {"success": True, "batch": batch}
+    except Exception as exc:
+        logger.error(f"Failed to create batch: {exc}")
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/batches/{batch_id}")
+def get_batch(batch_id: str):
+    """Get full batch data including item status."""
+    batch = BatchManager.get_batch(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return {"batch": batch}
+
+
+@app.delete("/api/batches/{batch_id}")
+def delete_batch(batch_id: str):
+    """Permanently delete a batch and its isolated files."""
+    deleted = BatchManager.delete_batch(batch_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return {"success": True, "message": f"Batch {batch_id} deleted."}
+
+
+@app.post("/api/batches/{batch_id}/upload")
+async def upload_batch_files(batch_id: str, files: list[UploadFile] = File(...)):
+    """Upload browser files into this batch's isolated storage directory (never images/)."""
+    try:
+        updated_batch = BatchManager.add_uploaded_files(batch_id, files)
+        return {"success": True, "batch": updated_batch}
+    except Exception as exc:
+        logger.error(f"Error uploading files to batch {batch_id}: {exc}")
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/batches/{batch_id}/items/{item_id}")
+def remove_batch_item(batch_id: str, item_id: int):
+    """Remove a pending item from the batch."""
+    try:
+        updated = BatchManager.remove_item(batch_id, item_id)
+        return {"success": True, "batch": updated}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/batches/{batch_id}/items/{item_id}")
+def update_batch_item(batch_id: str, item_id: int, req: UpdateBatchItemRequest):
+    """Update specifications or metadata of an item during review."""
+    try:
+        updated = BatchManager.update_item_product(batch_id, item_id, req.product)
+        return {"success": True, "batch": updated}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/batches/{batch_id}/start")
+async def start_batch(batch_id: str, request: Request):
+    """Start or run batch streaming execution."""
+    batch = BatchManager.get_batch(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return StreamingResponse(BatchManager.run_batch_stream(batch_id, request), media_type="text/event-stream")
+
+
+@app.post("/api/batches/{batch_id}/pause")
+def pause_batch(batch_id: str):
+    """Request batch execution to pause."""
+    BatchManager.pause_batch(batch_id)
+    return {"success": True, "message": "Batch pause requested."}
+
+
+@app.post("/api/batches/{batch_id}/resume")
+async def resume_batch(batch_id: str, request: Request):
+    """Resume execution of a paused or stopped batch."""
+    return StreamingResponse(BatchManager.run_batch_stream(batch_id, request), media_type="text/event-stream")
+
+
+@app.post("/api/batches/{batch_id}/cancel")
+def cancel_specific_batch(batch_id: str):
+    """Cancel execution of a specific batch."""
+    BatchManager.cancel_batch(batch_id)
+    return {"success": True, "message": f"Batch {batch_id} cancelled."}
+
+
+@app.post("/api/batches/{batch_id}/retry")
+def retry_batch_failed(batch_id: str):
+    """Reset failed items in a batch back to pending."""
+    try:
+        updated = BatchManager.retry_failed(batch_id)
+        return {"success": True, "batch": updated}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/batches/{batch_id}/verify-commit")
+def verify_batch_commit(batch_id: str, req: BatchItemActionRequest):
+    """Dry-run verification before database commit: checks existing IDs and slug conflicts."""
+    try:
+        report = BatchManager.verify_db_commit(batch_id, req.item_ids)
+        return report
+    except Exception as exc:
+        logger.error(f"Error in verify_batch_commit: {exc}")
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/batches/{batch_id}/commit-db")
+def commit_batch_to_db(batch_id: str, req: BatchItemActionRequest):
+    """Commit analyzed products to Neon database using transactions."""
+    try:
+        result = BatchManager.commit_to_db(batch_id, req.item_ids)
+        return result
+    except Exception as exc:
+        logger.error(f"DB commit error: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/batches/{batch_id}/commit-cloudinary")
+def commit_batch_cloudinary(batch_id: str, req: BatchItemActionRequest):
+    """Upload analyzed product images to Cloudinary."""
+    try:
+        result = BatchManager.upload_to_cloudinary(batch_id, req.item_ids)
+        return result
+    except Exception as exc:
+        logger.error(f"Cloudinary upload error: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/batches/{batch_id}/images/{filename}")
+def get_batch_image(batch_id: str, filename: str):
+    """Serve image preview from batch isolated storage or source folder."""
+    batch = BatchManager.get_batch(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    from batch_manager import BATCHES_DIR
+
+    # 1. Check batch private folder
+    private_file = BATCHES_DIR / batch_id / "files" / filename
+    if private_file.is_file():
+        return FileResponse(private_file)
+
+    # 2. Check local folder
+    if batch.get("folder_path"):
+        local_file = Path(batch["folder_path"]) / filename
+        if local_file.is_file():
+            return FileResponse(local_file)
+
+    # 3. Check IMAGES_DIR
+    proj_file = IMAGES_DIR / filename
+    if proj_file.is_file():
+        return FileResponse(proj_file)
+
+    raise HTTPException(status_code=404, detail="Image file not found")
+
+
+@app.get("/api/batches/{batch_id}/export")
+def export_batch_products(batch_id: str, format: str = "json"):
+    """Export completed products from a batch as JSON or CSV."""
+    batch = BatchManager.get_batch(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    products = [img["product_data"] for img in batch.get("images", []) if img.get("product_data")]
+
+    if format.lower() == "csv":
+        import csv
+        import io
+        from fastapi.responses import Response
+
+        output = io.StringIO()
+        fieldnames = ["id", "name", "brand", "price", "gender", "title", "subtitle", "image"]
+        writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        for p in products:
+            writer.writerow(p)
+
+        return Response(
+            content=output.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={batch_id}_products.csv"}
+        )
+
+    return {"batch_id": batch_id, "batch_name": batch["name"], "count": len(products), "products": products}
+
+
+# -----------------------------------------------------------------------------
+# Diagnostic / Connection Testing Endpoints
+# -----------------------------------------------------------------------------
+@app.post("/api/test/gemini")
+def test_gemini_connection():
+    """Verify Gemini API key and model availability."""
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        return {"success": False, "message": "GEMINI_API_KEY is not set in .env"}
+    try:
+        from google import genai
+        client = genai.Client(api_key=key)
+        model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        resp = client.models.generate_content(
+            model=model,
+            contents="Ping. Respond with 'PONG'.",
+        )
+        return {"success": True, "model": model, "response": resp.text.strip() if resp.text else "OK"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/test/database")
+def test_db_connection():
+    """Verify Neon PostgreSQL connectivity and return table row count."""
+    conn = get_db_connection()
+    if not conn:
+        return {"success": False, "message": "Failed to connect to Neon PostgreSQL. Check DATABASE_URL."}
+    try:
+        with conn.cursor() as cur:
+            cur.execute('SELECT COUNT(*) FROM "products";')
+            count = cur.fetchone()["count"]
+        conn.close()
+        return {"success": True, "table": "products", "row_count": count}
+    except Exception as e:
+        if conn:
+            conn.close()
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/test/cloudinary")
+def test_cloudinary_connection():
+    """Verify Cloudinary credentials."""
+    cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME")
+    api_key = os.getenv("CLOUDINARY_API_KEY")
+    api_secret = os.getenv("CLOUDINARY_API_SECRET")
+    folder = os.getenv("CLOUDINARY_FOLDER", "timect/admin/products")
+    if not (cloud_name and api_key and api_secret):
+        return {"success": False, "message": "Cloudinary credentials missing in .env"}
+    try:
+        import cloudinary
+        import cloudinary.api
+        cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret, secure=True)
+        res = cloudinary.api.ping()
+        return {"success": True, "cloud_name": cloud_name, "folder": folder, "status": res.get("status")}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 
 BATCH_CANCELLED = False
@@ -679,7 +1224,11 @@ if FRONTEND_DIST.exists():
 
     @app.get("/{full_path:path}")
     def serve_frontend(full_path: str):
-        if full_path.startswith("api") or full_path.startswith("images-static"):
+        if (
+            full_path.startswith("api")
+            or full_path.startswith("images-static")
+            or full_path.startswith("images-trash")
+        ):
             raise HTTPException(status_code=404, detail="Not Found")
         target = FRONTEND_DIST / full_path
         if target.is_file():
