@@ -24,11 +24,36 @@ import {
   ChevronRight,
   Eye,
   Sliders,
-  Sparkles
+  Sparkles,
+  Clock,
+  Image as ImageIcon
 } from 'lucide-react';
 import { api } from '../services/api';
 import ProductDetailModal from '../components/ProductDetailModal';
 import ConfirmModal from '../components/ConfirmModal';
+
+function resolveBatchItemImage(item, product) {
+  const p = product || item?.product_data;
+  // 1. If it has a real Cloudinary URL
+  if (p?.image && p.image.includes('cloudinary.com')) {
+    return p.image;
+  }
+  if (item?.cloudinary_url && item.cloudinary_url.includes('cloudinary.com')) {
+    return item.cloudinary_url;
+  }
+  // 2. Use the local batch image preview URL
+  if (item?.preview_url) {
+    return item.preview_url;
+  }
+  if (p?.local_preview_url) {
+    return p.local_preview_url;
+  }
+  // 3. Fallback if valid remote URL
+  if (p?.image && !p.image.includes('your-cdn.com')) {
+    return p.image;
+  }
+  return '';
+}
 
 export default function BatchManagerPage({
   batches,
@@ -705,11 +730,15 @@ export default function BatchManagerPage({
                               }}
                             >
                               <img
-                                src={item.preview_url}
+                                src={resolveBatchItemImage(item, item.product_data)}
                                 alt={item.name}
                                 style={{ width: '100%', height: '100%', objectFit: 'contain' }}
                                 onError={(e) => {
-                                  e.currentTarget.style.display = 'none';
+                                  if (item.preview_url && e.currentTarget.src !== window.location.origin + item.preview_url) {
+                                    e.currentTarget.src = item.preview_url;
+                                  } else {
+                                    e.currentTarget.style.display = 'none';
+                                  }
                                 }}
                               />
                             </div>
@@ -739,7 +768,11 @@ export default function BatchManagerPage({
                             <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
                               {item.product_data && (
                                 <button
-                                  onClick={() => setEditingProduct(item.product_data)}
+                                  onClick={() => setEditingProduct({
+                                    ...item.product_data,
+                                    local_preview_url: item.product_data.local_preview_url || item.preview_url,
+                                    source_image: item.product_data.source_image || item.name,
+                                  })}
                                   className="btn-ghost btn-sm"
                                   title="Review & edit specifications"
                                 >
@@ -907,6 +940,7 @@ export default function BatchManagerPage({
                     {selectedBatch.images?.filter((m) => m.product_data).map((item) => {
                       const p = item.product_data;
                       const isSelected = selectedItemIds.has(item.id);
+                      const thumbSrc = resolveBatchItemImage(item, p);
                       return (
                         <tr key={item.id} style={{ background: isSelected ? 'rgba(229, 184, 105, 0.04)' : undefined }}>
                           <td>
@@ -929,11 +963,22 @@ export default function BatchManagerPage({
                                 justifyContent: 'center',
                               }}
                             >
-                              <img
-                                src={p.image || item.preview_url}
-                                alt={p.name}
-                                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-                              />
+                              {thumbSrc ? (
+                                <img
+                                  src={thumbSrc}
+                                  alt={p.name}
+                                  style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                                  onError={(e) => {
+                                    if (item.preview_url && e.currentTarget.src !== window.location.origin + item.preview_url) {
+                                      e.currentTarget.src = item.preview_url;
+                                    } else {
+                                      e.currentTarget.style.display = 'none';
+                                    }
+                                  }}
+                                />
+                              ) : (
+                                <Clock size={16} style={{ color: 'var(--text-dim)' }} />
+                              )}
                             </div>
                           </td>
                           <td>
@@ -957,7 +1002,11 @@ export default function BatchManagerPage({
                           </td>
                           <td style={{ textAlign: 'right' }}>
                             <button
-                              onClick={() => setEditingProduct(p)}
+                              onClick={() => setEditingProduct({
+                                ...p,
+                                local_preview_url: p.local_preview_url || item.preview_url,
+                                source_image: p.source_image || item.name,
+                              })}
                               className="btn-secondary btn-sm"
                             >
                               <Edit3 size={12} />

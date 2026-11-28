@@ -900,6 +900,9 @@ def commit_batch_cloudinary(batch_id: str, req: BatchItemActionRequest):
 @app.get("/api/batches/{batch_id}/images/{filename}")
 def get_batch_image(batch_id: str, filename: str):
     """Serve image preview from batch isolated storage or source folder."""
+    import urllib.parse
+    clean_name = urllib.parse.unquote(filename).strip()
+
     batch = BatchManager.get_batch(batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="Batch not found")
@@ -907,20 +910,39 @@ def get_batch_image(batch_id: str, filename: str):
     from batch_manager import BATCHES_DIR
 
     # 1. Check batch private folder
-    private_file = BATCHES_DIR / batch_id / "files" / filename
-    if private_file.is_file():
-        return FileResponse(private_file)
+    batch_files_dir = BATCHES_DIR / batch_id / "files"
+    if batch_files_dir.is_dir():
+        for candidate in (clean_name, filename):
+            target = batch_files_dir / candidate
+            if target.is_file():
+                return FileResponse(target)
+        target_stem = Path(clean_name).stem.lower()
+        for f in batch_files_dir.iterdir():
+            if f.is_file() and f.stem.lower() == target_stem:
+                return FileResponse(f)
 
     # 2. Check local folder
     if batch.get("folder_path"):
-        local_file = Path(batch["folder_path"]) / filename
-        if local_file.is_file():
-            return FileResponse(local_file)
+        folder = Path(batch["folder_path"])
+        if folder.is_dir():
+            for candidate in (clean_name, filename):
+                target = folder / candidate
+                if target.is_file():
+                    return FileResponse(target)
+            target_stem = Path(clean_name).stem.lower()
+            for f in folder.iterdir():
+                if f.is_file() and f.stem.lower() == target_stem:
+                    return FileResponse(f)
 
     # 3. Check IMAGES_DIR
-    proj_file = IMAGES_DIR / filename
-    if proj_file.is_file():
-        return FileResponse(proj_file)
+    for candidate in (clean_name, filename):
+        proj_file = IMAGES_DIR / candidate
+        if proj_file.is_file():
+            return FileResponse(proj_file)
+    target_stem = Path(clean_name).stem.lower()
+    for f in IMAGES_DIR.iterdir():
+        if f.is_file() and f.stem.lower() == target_stem:
+            return FileResponse(f)
 
     raise HTTPException(status_code=404, detail="Image file not found")
 

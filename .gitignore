@@ -33,6 +33,20 @@ output/*
 logs/*
 !logs/.gitkeep
 
+# Batch data, staged uploads & trash
+data/batches/
+data/batches/*
+!data/batches/.gitkeep
+data/trash/
+data/trash/*
+!data/trash/.gitkeep
+data/
+
+# Frontend builds & dependencies
+frontend/dist/
+frontend/node_modules/
+node_modules/
+
 # OS / editor
 .DS_Store
 Thumbs.db

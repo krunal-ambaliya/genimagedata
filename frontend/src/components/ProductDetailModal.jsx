@@ -31,6 +31,11 @@ export default function ProductDetailModal({
 
   const [saving, setSaving] = useState(false);
 
+  const isCloudinary = (url) => url && typeof url === 'string' && (url.includes('cloudinary.com') || (url.startsWith('http') && !url.includes('your-cdn.com')));
+  const previewSrc = isCloudinary(formData.image)
+    ? formData.image
+    : (product.local_preview_url || product.preview_url || (formData.image && !formData.image.includes('your-cdn.com') ? formData.image : ''));
+
   const handleChange = (field, value) => {
     setFormData((prev) => ({ ...prev, [field]: value }));
   };
@@ -106,11 +111,17 @@ export default function ProductDetailModal({
                 position: 'relative',
               }}
             >
-              {formData.image ? (
+              {previewSrc ? (
                 <img
-                  src={formData.image}
+                  src={previewSrc}
                   alt={formData.name}
                   style={{ width: '100%', height: 280, objectFit: 'contain' }}
+                  onError={(e) => {
+                    const fallback = product.local_preview_url || product.preview_url;
+                    if (fallback && e.currentTarget.src !== window.location.origin + fallback) {
+                      e.currentTarget.src = fallback;
+                    }
+                  }}
                 />
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', color: 'var(--text-dim)', gap: '0.5rem' }}>
