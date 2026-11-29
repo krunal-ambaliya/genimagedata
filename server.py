@@ -304,11 +304,21 @@ def upload_to_cloudinary(req: CloudinaryUploadRequest):
 
     cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret, secure=True)
 
-    img_path = IMAGES_DIR / req.image_filename
-    if not img_path.is_file():
-        img_path = PROCESSED_DIR / f"{Path(req.image_filename).stem}.jpg"
-    if not img_path.is_file():
-        raise HTTPException(status_code=404, detail=f"File {req.image_filename} not found")
+    req_p = Path(req.image_filename)
+    if req_p.is_file():
+        img_path = req_p
+    elif (IMAGES_DIR / req.image_filename).is_file():
+        img_path = IMAGES_DIR / req.image_filename
+    else:
+        # Check batch folders for the original source file
+        from batch_manager import BATCHES_DIR
+        batch_matches = list(BATCHES_DIR.glob(f"*/files/{req_p.name}"))
+        if batch_matches and batch_matches[0].is_file():
+            img_path = batch_matches[0]
+        elif (PROCESSED_DIR / f"{req_p.stem}.jpg").is_file():
+            img_path = PROCESSED_DIR / f"{req_p.stem}.jpg"
+        else:
+            raise HTTPException(status_code=404, detail=f"File {req.image_filename} not found")
 
     prefix = req.prefix or "timect"
     public_id = f"{prefix}_{req.id}"
@@ -1149,7 +1159,7 @@ async def process_batch_stream(req: ProcessFolderRequest, request: Request):
                         public_id = f"timect_{current_id}"
                         res = await asyncio.to_thread(
                             cloudinary.uploader.upload,
-                            str(proc_path if proc_path.is_file() else source),
+                            str(source if source.is_file() else proc_path),
                             folder=folder,
                             public_id=public_id,
                             overwrite=True,

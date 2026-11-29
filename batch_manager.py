@@ -578,9 +578,8 @@ class BatchManager:
             if not fpath.is_file():
                 continue
 
-            # Check preprocessed file first
-            proc_path = PROCESSED_DIR / f"{fpath.stem}.jpg"
-            source_to_upload = proc_path if proc_path.is_file() else fpath
+            # Always upload the untouched original source image (never the downscaled/compressed processed JPG)
+            source_to_upload = fpath if fpath.is_file() else (PROCESSED_DIR / f"{fpath.stem}.jpg")
 
             pid = img.get("product_id")
             public_id = f"timect_{pid}"
@@ -738,7 +737,7 @@ class BatchManager:
                 img["brand"] = product_dict["brand"]
                 img["status"] = "completed"
 
-                # 4. Optional Cloudinary upload
+                # 4. Optional Cloudinary upload (uploading original source image untouched)
                 if auto_cloudinary:
                     try:
                         import cloudinary.uploader
@@ -746,7 +745,7 @@ class BatchManager:
                         public_id = f"timect_{allocated_id}"
                         res = await asyncio.to_thread(
                             cloudinary.uploader.upload,
-                            str(proc_path if proc_path.is_file() else fpath),
+                            str(fpath if fpath.is_file() else proc_path),
                             folder=folder,
                             public_id=public_id,
                             overwrite=True,
