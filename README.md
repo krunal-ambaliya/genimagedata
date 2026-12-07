@@ -1,181 +1,197 @@
-# Watch Image → JSON Pipeline & AI Automation Studio
+# Timect Catalog AI — Multimodal Product Catalog Automation Studio
 
-Convert wrist-watch photos into a structured catalog using Gemini 3.5 Flash-Lite, upload to Cloudinary, and sync with Neon PostgreSQL.
+An end-to-end **AI catalog automation platform** and **full-stack inventory studio** that converts raw product photography into validated, database-ready e-commerce records using **Gemini Vision AI**, **FastAPI (SSE)**, **React**, **Cloudinary**, and **Neon PostgreSQL**.
 
-## 🚀 Quick Start (Web App & API)
-
-Run the full web app (FastAPI backend + React frontend) in **one command**:
-
-```powershell
-.\venv\Scripts\python.exe server.py
-# or simply double-click run_studio.bat
-```
-Then open: **`http://localhost:8000`**
-
-### Features of the Web Studio:
-1. **AI Image Scanner:** Drag-and-drop or upload any watch photo to extract full specifications, case dimension, movement type, strap details, and title in seconds.
-2. **Interactive Catalog Editor:** Review & customize prices, tags, and descriptions directly before saving.
-3. **1-Click Integrations:**
-   - ☁️ Upload to Cloudinary (`timect/admin/products`)
-   - 💾 Save / Upsert to Neon DB `products` table
-   - 📥 Export individual JSON records
-4. **Live Database Catalog Explorer:** Search and view all 52 products live in your Neon DB.
-5. **Source Image Library:** Browse and scan from your local `images/` directory.
+Built to replace manual product data entry with a fault-tolerant, human-in-the-loop pipeline featuring isolated batch staging, real-time streaming progress, deterministic ID allocation, and transactional rollback snapshots.
 
 ---
 
-## Setup
+## Architecture & Data Flow
+
+```text
+  [React 19 + Vite Studio] ──(REST / SSE)──▶ [FastAPI Backend & Batch Manager]
+                                                       │
+           ┌───────────────────────────────────────────┼───────────────────────────────────────────┐
+           ▼                                           ▼                                           ▼
+  [AI Analysis Path]                         [Isolated Batch Staging]                    [Cloud & DB Commit Path]
+  • Pillow resize (≤1024px JPEG)             • data/batches/<batch_id>/                  • Original full-res upload
+  • Gemini Vision API + retry/cache          • Pause / Resume / Cancel / Retry             to Cloudinary CDN
+  • Pydantic v2 schema coercion              • Human spec editor & review                • Neon PostgreSQL upsert
+  • Spec normalization & slugging            • Safe MAX(id)+1 allocation                   with pre-write snapshots
+```
+
+---
+
+## Key Engineering Highlights
+
+- **Multimodal Extraction & Schema Enforcement:** Uses Google GenAI (`gemini-3.5-flash-lite` with automatic fallback across `GEMINI_FALLBACK_MODELS`), rate limiting, and retry handling to extract structured specifications (`WatchData` via Pydantic v2), followed by deterministic normalization (`spec_normalize.py`) and slug generation (`postprocess.py`).
+- **Real-Time Batch Pipeline (SSE):** Supports both browser folder uploads and local filesystem directory scans inside isolated per-batch workspaces (`batch_manager.py`). Streams per-item lifecycle events (`pending`, `processing`, `completed`, `failed`, `cancelled`, `uploaded`, `saved`) over **Server-Sent Events** with live pause, resume, cancel, and failed-item retry controls.
+- **Asset Quality Isolation:** Downscales images (`MAX_IMAGE_SIDE=1024`, JPEG) solely to optimize Gemini Vision payload size and latency, while **always uploading the original, untouched source image** (full-resolution PNG/JPG/WebP) to Cloudinary.
+- **Transactional Database Safety & Rollback:** Queries live PostgreSQL `MAX(id)` for collision-free ID allocation, runs pre-commit duplicate/conflict checks, executes atomic `ON CONFLICT` upserts (`psycopg`), and saves pre-write JSON snapshots for one-command rollback (`--revert-db`, `--revert-images`, `--revert-db-images`).
+- **Full-Stack Studio UI + CLI Parity:**
+  - **Dashboard:** Live service health checks (Gemini API, Neon DB, Cloudinary), inventory metrics, and recent batch activity.
+  - **Batch Manager:** Staging, configurable run limits/flags, real-time log stream, inline specification editor, and gated external commits (disabled by default to prevent accidental writes).
+  - **Product Catalog Explorer:** Searchable, filterable, paginated view of the 25-column PostgreSQL `products` table with detail editing and CSV/JSON export.
+  - **Source Library & Settings:** Local asset browser with soft-delete Trash / Recycle Bin restore, cache status tracking, and runtime Gemini API key management.
+  - **Single Scanner:** Instant single-image AI analysis modal.
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+|---|---|
+| **Frontend** | React 19, Vite, Lucide React, Custom Dark Studio CSS |
+| **Backend & Streaming** | Python 3.12, FastAPI, Uvicorn, Server-Sent Events (SSE), Pydantic v2 |
+| **AI & Image Processing** | Google GenAI SDK (Gemini Vision), Pillow (`pillow`), `python-slugify` |
+| **Database & Storage** | Neon PostgreSQL (`psycopg`), Cloudinary SDK |
+| **CLI & Export Tools** | `gspread` / Google Sheets API, CSV/JSON import & export, Pytest |
+
+---
+
+## Quick Start
+
+### 1. Setup Environment
 
 ```powershell
-cd D:\all\websites\work\genimagedata
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 copy .env.example .env
 ```
 
-Add a free Gemini key from [Google AI Studio](https://aistudio.google.com/apikey) to `.env`:
-
-```
-GEMINI_API_KEY=your_key_here
-GEMINI_MODEL=gemini-3.5-flash-lite
-```
-
-Gemini 2.5 models are blocked for new API keys. Leave `GEMINI_MODEL` unset (or use `gemini-3.5-flash-lite`); the client remaps retired names and falls back automatically.
-
-Drop source photos into `images/` (`image_01.jpg` … `image_50.jpg` or any names).
-
-## Run
+Install frontend dependencies:
 
 ```powershell
-# smoke-test the first 3 images
+cd frontend
+npm install
+cd ..
+```
+
+Configure `.env` with your credentials:
+
+```env
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-3.5-flash-lite
+
+# Optional integrations
+DATABASE_URL=postgresql://user:pass@host/dbname?sslmode=require
+CLOUDINARY_URL=cloudinary://api_key:api_secret@cloud_name
+CLOUDINARY_FOLDER=timect/admin/products
+```
+
+> Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
+
+### 2. Run the Application
+
+#### Development Mode (Backend + Frontend Dev Server)
+
+Run both commands in **two separate terminals** from the project root:
+
+**Terminal 1 — Backend (FastAPI on port `8000`):**
+```powershell
+.\venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8000 --reload
+```
+
+**Terminal 2 — Frontend (Vite dev server on port `5173`):**
+```powershell
+cd frontend
+npm run dev
+```
+
+Open **`http://127.0.0.1:5173`** (Vite proxies `/api`, `/images-static`, and `/images-trash` to `http://127.0.0.1:8000`).
+
+#### Single-Command Mode (Built Frontend)
+
+If the frontend production bundle is built (`cd frontend; npm run build`), run only the backend:
+
+```powershell
+.\venv\Scripts\python.exe server.py
+# or double-click run_studio.bat
+```
+
+Open **`http://localhost:8000`**.
+
+---
+
+## CLI Pipeline Reference
+
+All core pipeline operations can also be executed headlessly via `build_dataset.py`:
+
+```powershell
+# Smoke-test the first 3 images
 python build_dataset.py --limit 3
 
-# full batch
+# Run full batch (cached items in cache/*.json are automatically resumed)
 python build_dataset.py
 
-# resize only
+# Resize/preprocess images only (no API calls)
 python build_dataset.py --preprocess-only
 
-# ignore cache and re-call Gemini
+# Ignore cache and force re-analysis
 python build_dataset.py --force
 
-# review CSV
+# Export flattened CSV for review / re-import edited CSV corrections
 python build_dataset.py --export-csv output\review.csv
-
-# rebuild the id → original image map from existing output
-python build_dataset.py --map-images
-
-# upsert watches.json into the Neon products table (snapshots overwritten rows)
-python build_dataset.py --feed-db
-
-# undo the last feed
-python build_dataset.py --revert-db
-
-# upload local images to Cloudinary as timect_{id}
-python build_dataset.py --upload-images
-
-# delete that Cloudinary upload and restore previous URLs
-python build_dataset.py --revert-images
-
-#remap the images to DB query only without reupload
-python build_dataset.py --map-db-images
-
-python build_dataset.py --revert-db-images
-```
-
-Resume is the default: cached files in `cache/{stem}.json` skip the API. A mid-run crash can be continued by running the same command again.
-
-## Output
-
-| Path | What it is |
-|---|---|
-| `output/watches.json` | Combined catalog (one object per watch) |
-| `output/watch_images.json` | Slim map: watch `id` → original image filename + catalog image URL |
-| `output/manifest.json` | id / slug / source filename / status |
-| `output/review.csv` | Flattened columns for human review (if requested) |
-| `cache/*.json` | Raw validated-ready AI JSON per image |
-| `logs/errors.jsonl` | Per-image failures |
-
-Dummy fields (`id`, `slug`, `price`, Cloudinary-style `image` URLs, flags) are generated locally. Everything visually inferable comes from Gemini and is coerced through the Pydantic schema in `models.py`.
-
-Re-import a corrected review CSV:
-
-```powershell
 python import_corrections.py output\review.csv
-```
 
-Rows match on `slug`. Only non-empty cells overwrite the JSON.
-
-## Neon products table
-
-Set `DATABASE_URL` in `.env` to your Neon connection string (see `.env.example`).
-
-```powershell
+# Upsert catalog to Neon PostgreSQL (with snapshot rollback)
 python build_dataset.py --feed-db
 python build_dataset.py --revert-db
-```
 
-`--feed-db` writes `output/watches.json` into `products` with the same columns as the live table (`id`, `slug`, flags, `price`, jsonb `sizes`/`images`/`variants`/`specifications`, etc.). Existing rows that share an `id` or `slug` are saved to `output/products_feed_snapshot.json` first. `--revert-db` deletes the fed ids and restores that snapshot.
-
-Same actions as a standalone script:
-
-```powershell
-python feed_products.py
-python feed_products.py --revert
-```
-
-`--force` replaces an existing snapshot if you feed again without reverting.
-
-Map already-uploaded Cloudinary URLs onto `products.image` / `products.images` (does not upload):
-
-```powershell
-python build_dataset.py --map-db-images
-python build_dataset.py --revert-db-images
-```
-
-That writes `output/map_product_images.sql` and applies the same `UPDATE`s. Revert restores the previous image columns.
-
-## Cloudinary images
-
-Set `CLOUDINARY_URL` (or `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET`) in `.env`. Uploads are named `{prefix}_{id}` — default `timect_0`, `timect_1`, … — under `CLOUDINARY_FOLDER` (`timect/admin/products` by default).
-
-```powershell
+# Upload original images to Cloudinary (with snapshot rollback)
 python build_dataset.py --upload-images
 python build_dataset.py --revert-images
+
+# Map existing Cloudinary URLs to PostgreSQL without re-uploading
+python build_dataset.py --map-db-images
+python build_dataset.py --revert-db-images
+
+# Optional: export review sheet to Google Sheets
+python build_dataset.py --export-sheets
 ```
 
-`--upload-images` sends the original file from `images/` (falling back to `images/processed/`), writes the Cloudinary URL into `watches.json` and `watch_images.json`, and stores a snapshot at `output/cloudinary_upload_snapshot.json`. `--revert-images` destroys those public IDs and restores the previous URLs.
+---
 
-Standalone:
+## Testing
+
+Install dev dependencies and run the unit test suite (`tests/`):
 
 ```powershell
-python upload_images.py
-python upload_images.py --revert
+pip install -r requirements-dev.txt
+.\venv\Scripts\python.exe -m pytest
 ```
 
-## Optional Google Sheets
+Frontend lint & production build verification:
 
-1. Create a GCP service account, share a sheet with that email, save the JSON key.
-2. Set `GOOGLE_SHEETS_CREDENTIALS` and `GOOGLE_SHEETS_SPREADSHEET` in `.env`.
-3. Run `python build_dataset.py --export-sheets`.
-
-## Layout
-
+```powershell
+cd frontend
+npm run lint
+npm run build
 ```
-images/                  source photos
-images/processed/        resized JPEGs (max 1024px)
-output/watches.json
-output/watch_images.json
-cache/
-models.py                Pydantic schema
-gemini_client.py         retries, cache, JSON extraction
-preprocess.py            Pillow resize/compress
-postprocess.py           slug / price / image URLs
-build_dataset.py         main CLI
-feed_products.py         watches.json → Neon products (+ revert)
-upload_images.py         local images → Cloudinary as timect_{id} (+ revert)
-map_db_images.py         existing Cloudinary URLs → Neon products.image (+ revert)
-sheets_export.py         CSV + Sheets flatten
-import_corrections.py    CSV → JSON patch
+
+---
+
+## Project Structure
+
+```text
+├── server.py                 # FastAPI server, SSE streaming endpoints & static UI mount
+├── batch_manager.py          # Isolated batch staging, lifecycle state & safe commit logic
+├── gemini_client.py          # Gemini Vision client, fallback routing, caching & rate limits
+├── models.py                 # Pydantic v2 schemas for watch specifications & validation
+├── preprocess.py             # Pillow resizing/compression for AI token optimization
+├── postprocess.py            # Slug generation, enrichment & DB row formatting
+├── spec_normalize.py         # Specification normalization helpers
+├── build_dataset.py          # Unified CLI pipeline runner
+├── feed_products.py          # Transactional Neon PostgreSQL upsert & snapshot revert
+├── upload_images.py          # Cloudinary uploader & snapshot revert
+├── map_db_images.py          # Remap Cloudinary URLs into PostgreSQL
+├── import_corrections.py     # Patch JSON catalog from edited review CSV
+├── sheets_export.py          # CSV & Google Sheets exporter
+├── frontend/                 # React 19 + Vite dark-theme catalog studio
+│   └── src/
+│       ├── pages/            # Dashboard, BatchManager, Catalog, SourceLibrary, Settings
+│       ├── components/       # Modals (Scanner, ProductDetail, Confirm), Sidebar, Header
+│       └── services/api.js   # REST + SSE client
+└── tests/                    # Pytest unit tests for pipeline, models & DB/CDN sync
 ```
